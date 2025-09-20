@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Blemish Removal — OpenCV.js demo</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial; margin: 18px; color:#222 }
+    h1 { margin: 0 0 10px 0; font-size: 20px }
+    .controls { display:flex; gap:12px; align-items:center; margin-bottom:12px; flex-wrap:wrap }
+    label { font-size:13px }
+    #canvasWrap { position: relative; display:inline-block; background:#eee; border:1px solid #ccc; }
+    canvas { display:block; max-width:100%; height:auto; }
+    #maskCanvas { position:absolute; left:0; top:0; pointer-events: none; }
+    .hint { font-size:12px; color:#555; margin-top:8px; }
+    button, input[type=range] { font-size:13px }
+    .small { font-size:12px; padding:6px 8px }
+    #loading { color:#aa0000; display:none }
+    .row { margin-top:12px; }
+    .toolbar { display:flex; gap:8px; align-items:center; margin-left:6px }
+    .note { font-size:12px; color:#666 }
+  </style>
+</head>
+<body>
+  <h1>Blemish Removal — client-side demo (OpenCV.js)</h1>
+
+  <div class="controls">
+    <label>
+      Image:
+      <input id="fileIn" type="file" accept="image/*">
+    </label>
+
+    <button id="useSample" class="small">Use sample image</button>
+
+    <label>
+      Brush:
+      <input id="brushRange" type="range" min="4" max="80" value="30">
+    </label>
+
+    <div class="toolbar">
+      <button id="paintBtn" class="small" title="Toggle paint mode">Paint mask</button>
+      <button id="pickSrcBtn" class="small" title="Pick source center by clicking image">Pick source</button>
+      <button id="applyBtn" class="small">Apply seamlessClone</button>
+      <button id="undoBtn" class="small">Undo mask stroke</button>
+      <button id="clearBtn" class="small">Clear mask</button>
+      <button id="saveBtn" class="small">Save result</button>
+    </div>
+
+    <span id="loading">loading OpenCV.js…</span>
+  </div>
+
+  <div id="canvasWrap">
+    <canvas id="imgCanvas" width="800" height="600"></canvas>
+    <canvas id="maskCanvas" width="800" height="600"></canvas>
+  </div>
+
+  <div class="hint">
+    Instructions: Click "Paint mask" and drag to paint over the blemish. Click "Pick source" then click a point on the image to choose where to sample pixels from. Press "Apply seamlessClone" to blend. You can upload your own photo.
+  </div>
+
+  <div class="row note">
+    This demo uses OpenCV.js `seamlessClone` (Poisson blending). It’s a simple browser-port of the same idea used in the original repo.
+  </div>
+
+<script>
+/* Basic client-side blemish-removal demo using OpenCV.js
+   - single-page; no server required (works on GitHub Pages)
+   - painting creates a mask; pick source point; seamlessClone blends.
+*/
+
+const imgCanvas = document.getElementById('imgCanvas');
+const maskCanvas = document.getElementById('maskCanvas');
+const ctx = imgCanvas.getContext('2d');
+const mctx = maskCanvas.getContext('2d');
+
+const fileIn = document.getElementById('fileIn');
+const useSample = document.getElementById('useSample');
+const brushRange = document.getElementById('brushRange');
+const paintBtn = document.getElementById('paintBtn');
+const pickSrcBtn = document.getElementById('pickSrcBtn');
+const applyBtn = document.getElementById('applyBtn');
+const undoBtn = document.getElementById('undoBtn');
+const clearBtn = document.getElementById('clearBtn');
+const saveBtn = document.getElementById('saveBtn');
+const loadingSpan = document.getElementById('loading');
+
+let painting = false;
+let paintMode = false;
+let pickMode = false;
+let brushSize = Number(brushRange.value);
+let maskStack = []; // simple undo stack of ImageData
+let sampleImg = new Image();
+let srcCenter = null; // {x,y} in canvas coords
+
+// default sample image (data URL). We'll fallback to an external image URL.
+sampleImg.crossOrigin = "anonymous";
+sampleImg.src = 'https://raw.githubusercontent.com/CzJLee/Blemish-Removal/master/before-after-blemish.jpg'; // repo sample
+
+// adjust canvas sizes to image
+function fitCanvasesToImage(img) {
+  imgCanvas.width = img.width;
+  imgCanvas.height = img.height;
+  maskCanvas.width = img.width;
+  maskCanvas.height = img.height;
+  maskCanvas.style.left = '0px';
+  maskCanvas.style.top = '0px';
+}
+
+// draw a given image to canvas and clear mask
+function loadImageToCanvas(img) {
+  fitCanvasesToImage(img);
+  ctx.clearRect(0,0,imgCanvas.width,imgCanvas.height);
+  ctx.drawImage(img, 0, 0, imgCanvas.width, imgCanvas.height);
+  clearMask();
+  srcCenter = null;
+  drawCrosshair();
+}
+
+sampleImg.onload = () => {
+  // only draw sample when user clicks the button; do nothing yet
+};
+
+// image upload
+fileIn.addEventListener('change', (ev) => {
+  const f = ev.target.files && ev.target.files[0];
+  if (!f) return;
+  const url = URL.createObjectURL(f);
+  const img = new Image();
+  img.onload = () => {
+    loadImageToCanvas(img);
+    URL.revokeObjectURL(url);
+  };
+  img.src = url;
+});
+
+useSample.addEventListener('click', () => {
+  if (!sampleImg.complete) {
+    sampleImg.onload = () => loadImageToCanvas(sampleImg);
+  } else {
+    loadImageToCanvas(sampleImg);
+  }
+});
+
+// paint controls
+brushRange.addEventListener('input', () => { brushSize = Number(brushRange.value); });
+
+paintBtn.addEventListener('click', () => {
+  paintMode = !paintMode;
+  pickMode = false;
+  paintBtn.textContent = paintMode ? 'Painting (on)' : 'Paint mask';
+  pickSrcBtn.textContent = 'Pick source';
+});
+
+pickSrcBtn.addEventListener('click', () => {
+  pickMode = !pickMode;
+  paintMode = false;
+  pickSrcBtn.textContent = pickMode ? 'Picking (click image)' : 'Pick source';
+  paintBtn.textContent = 'Paint mask';
+});
+
+// drawing on maskCanvas via overlay (we will store mask as black/white on mctx)
+maskCanvas.addEventListener('mousedown', (e) => {
+  if (!paintMode) return;
+  painting = true;
+  saveMaskStack();
+  const pos = clientToCanvas(e, maskCanvas);
+  paintAt(pos.x, pos.y);
+});
+maskCanvas.addEventListener('mousemove', (e) => {
+  if (!painting || !paintMode) return;
+  const pos = clientToCanvas(e, maskCanvas);
+  paintAt(pos.x, pos.y);
+});
+window.addEventListener('mouseup', (e) => {
+  painting = false;
+});
+
+// picking source center
+imgCanvas.addEventListener('click', (e) => {
+  if (!pickMode) return;
+  const pos = clientToCanvas(e, imgCanvas);
+  srcCenter = {x: Math.round(pos.x), y: Math.round(pos.y)};
+  pickMode = false;
+  pickSrcBtn.textContent = 'Pick source';
+  drawCrosshair();
+});
+
+// helper: convert client coords to canvas coords
+function clientToCanvas(e, canvas) {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = canvas.width / rect.width;
+  const scaleY = canvas.height / rect.height;
+  return {
+    x: (e.clientX - rect.left) * scaleX,
+    y: (e.clientY - rect.top) * scaleY
+  };
+}
+
+// paint into mask (white = selected)
+function paintAt(x, y) {
+  mctx.fillStyle = 'white';
+  mctx.beginPath();
+  mctx.arc(x, y, brushSize/2, 0, Math.PI*2);
+  mctx.fill();
+  compositeOverlay();
+}
+
+// show red translucent overlay for mask so user sees it
+function compositeOverlay() {
+  // we keep actual mask in mctx as white on transparent; to show overlay create a temporary composite
+  const w = maskCanvas.width, h = maskCanvas.height;
+  const tmp = document.createElement('canvas');
+  tmp.width = w; tmp.height = h;
+  const tctx = tmp.getContext('2d');
+  // draw current image into tctx, then mask as red
+  tctx.clearRect(0,0,w,h);
+  // fill whole transparent
+  // now create overlay: red where mask is white
+  const maskData = mctx.getImageData(0,0,w,h);
+  const out = tctx.getImageData(0,0,w,h);
+  for (let i=0;i<maskData.data.length;i+=4) {
+    const alpha = maskData.data[i+3];
+    if (alpha>10) {
+      out.data[i]   = 255; // r
+      out.data[i+1] = 0;
+      out.data[i+2] = 0;
+      out.data[i+3] = 110;
+    } else {
+      out.data[i+3] = 0;
+    }
+  }
+  tctx.putImageData(out,0,0);
+  // now overlay: clear maskCanvas and draw overlay
+  mctx.clearRect(0,0,w,h);
+  mctx.drawImage(tmp,0,0);
+}
+
+// internal mask (binary) used for OpenCV must be white for region, black for elsewhere.
+// We will store a "binary mask" internally as a hidden canvas (maskBinCanvas) drawn when applying.
+// But to support undo we need to keep raw strokes — we saved the mctx ImageData prior to stroke.
+
+function saveMaskStack() {
+  try {
+    const data = mctx.getImageData(0,0,maskCanvas.width,maskCanvas.height);
+    maskStack.push(data);
+    // limit undo depth
+    if (maskStack.length>30) maskStack.shift();
+  } catch (e) { /* ignore */ }
+}
+undoBtn.addEventListener('click', () => {
+  if (maskStack.length===0) return;
+  const prev = maskStack.pop();
+  mctx.putImageData(prev,0,0);
+  // convert prev to overlay appearance: mask alpha>0 => red
+  // set back to overlay style:
+  const w = maskCanvas.width, h = maskCanvas.height;
+  const overlay = mctx.getImageData(0,0,w,h);
+  for (let i=0;i<overlay.data.length;i+=4) {
+    const a = overlay.data[i+3];
+    if (a>10) {
+      overlay.data[i] = 255; overlay.data[i+1]=0; overlay.data[i+2]=0; overlay.data[i+3]=110;
+    }
+  }
+  mctx.putImageData(overlay,0,0);
+});
+clearBtn.addEventListener('click', () => { clearMask(); maskStack=[]; });
+
+function clearMask() {
+  mctx.clearRect(0,0,maskCanvas.width,maskCanvas.height);
+  // also clear underlying binary mask if any (we render overlay from strokes)
+}
+
+// crosshair to show selected source center
+function drawCrosshair() {
+  // redraw original image (in case we previously drew crosshair)
+  // image is in ctx already; overlay crosshair on top by drawing into a temporary layer
+  // we'll draw crosshair into imgCanvas (overwriting), then redraw overlay maskCanvas on top (CSS stacking handles that)
+  // to avoid destroying original, redraw image from its current pixel source
+  // Get current image source by creating an Image from canvas data
+  const dataURL = imgCanvas.toDataURL();
+  const tmp = new Image();
+  tmp.onload = () => {
+    ctx.clearRect(0,0,imgCanvas.width,imgCanvas.height);
+    ctx.drawImage(tmp,0,0);
+    if (srcCenter) {
+      ctx.strokeStyle = 'lime';
+      ctx.lineWidth = Math.max(2, Math.round(imgCanvas.width/200));
+      ctx.beginPath();
+      ctx.moveTo(srcCenter.x-20, srcCenter.y);
+      ctx.lineTo(srcCenter.x+20, srcCenter.y);
+      ctx.moveTo(srcCenter.x, srcCenter.y-20);
+      ctx.lineTo(srcCenter.x, srcCenter.y+20);
+      ctx.stroke();
+      // small filled dot
+      ctx.fillStyle='lime';
+      ctx.beginPath(); ctx.arc(srcCenter.x, srcCenter.y, 3,0,Math.PI*2); ctx.fill();
+    }
+  };
+  tmp.src = dataURL;
+}
+
+// Apply seamlessClone using OpenCV.js
+applyBtn.addEventListener('click', () => {
+  if (typeof cv === 'undefined') {
+    alert('OpenCV.js not loaded yet!');
+    return;
+  }
+  // need an internal binary mask: white where user painted; black elsewhere
+  // We'll reconstruct a mask by sampling the overlay's alpha channel: if overlay alpha>0 => mask pixel=255
+  const w = maskCanvas.width, h = maskCanvas.height;
+  // create mask canvas in memory
+  const maskBin = document.createElement('canvas');
+  maskBin.width = w; maskBin.height = h;
+  const mbctx = maskBin.getContext('2d');
+  // get mask overlay pixels (on maskCanvas)
+  const overlay = mctx.getImageData(0,0,w,h);
+  const maskImgData = mbctx.createImageData(w,h);
+  for (let i=0;i<overlay.data.length;i+=4) {
+    const alpha = overlay.data[i+3];
+    if (alpha>30) {
+      maskImgData.data[i] = maskImgData.data[i+1] = maskImgData.data[i+2] = 255;
+      maskImgData.data[i+3] = 255;
+    } else {
+      maskImgData.data[i+3] = 0;
+    }
+  }
+  mbctx.putImageData(maskImgData,0,0);
+
+  // If mask is empty, warn
+  const hasMask = Array.from(maskImgData.data).some((v,i)=> (i%4===3) && v>0);
+  if (!hasMask) { alert('Please paint a mask over the area you want to remove.'); return; }
+
+  // If source center not selected, default to a point to the right of the mask (simple heuristic)
+  if (!srcCenter) {
+    // compute centroid of mask to guess a reasonable center (move to right by 60 px)
+    let sumx=0,sumy=0,c=0;
+    for (let y=0;y<h;y++){
+      for (let x=0;x<w;x++){
+        const ai = (y*w + x)*4 + 3;
+        if (maskImgData.data[ai] > 10) { sumx+=x; sumy+=y; c++; }
+      }
+    }
+    if (c>0) {
+      srcCenter = {x: Math.min(w-1, Math.round(sumx/c + 60)), y: Math.round(sumy/c)};
+    } else {
+      srcCenter = {x: Math.round(w/2), y: Math.round(h/2)};
+    }
+    drawCrosshair();
+  }
+
+  // Convert canvases to cv.Mat
+  const srcMat = cv.imread(imgCanvas); // src image (destination for clone)
+  // we'll use the same image as the "source" image too (like cloning from a nearby region)
+  const srcForClone = srcMat.clone();
+
+  const maskMat = cv.imread(maskBin); // mask is white/black
+
+  // seamlessClone(srcForClone, srcMat, maskMat, center, flags, dst)
+  const dst = new cv.Mat();
+  const center = new cv.Point(srcCenter.x, srcCenter.y);
+  try {
+    // flags: cv.NORMAL_CLONE or cv.MIXED_CLONE
+    cv.seamlessClone(srcForClone, srcMat, maskMat, center, dst, cv.MIXED_CLONE);
+    // present result in canvas
+    cv.imshow(imgCanvas, dst);
+    // clear overlay mask (user can keep it)
+    // convert mask to a faint overlay again (keep previous overlay)
+    // update display
+    // reset mats
+  } catch (err) {
+    console.error(err);
+    alert('seamlessClone failed: ' + err);
+  } finally {
+    srcMat.delete();
+    srcForClone.delete();
+    maskMat.delete();
+    dst.delete();
+  }
+});
+
+// Save result as PNG
+saveBtn.addEventListener('click', () => {
+  const link = document.createElement('a');
+  link.download = 'blemish_result.png';
+  link.href = imgCanvas.toDataURL('image/png');
+  link.click();
+});
+
+// small initialization: start with sample
+window.addEventListener('load', () => {
+  // draw a blank canvas prompting user
+  ctx.fillStyle = '#ddd';
+  ctx.fillRect(0,0,imgCanvas.width,imgCanvas.height);
+  ctx.fillStyle = '#666';
+  ctx.font = '16px sans-serif';
+  ctx.fillText('Load an image or click "Use sample image"', 20, 40);
+  loadingSpan.style.display = 'inline';
+});
+
+// allow pan/zoom later? not yet
+
+/* OpenCV.js loader:
+   We'll load from official docs CDN. It may take a couple seconds.
+*/
+(function loadOpenCv(){
+  const script = document.createElement('script');
+  script.async = true;
+  // Use OpenCV.js from official site (WASM build)
+  // pick a stable release path (4.x); if this 404s, swap to an alternative CDN
+  script.src = 'https://docs.opencv.org/4.x/opencv.js';
+  script.onload = () => {
+    // wait for cv to be ready
+    cv['onRuntimeInitialized']= () => {
+      loadingSpan.style.display = 'none';
+      console.log('OpenCV.js ready', cv.getBuildInformation ? cv.getBuildInformation() : '');
+    };
+  };
+  script.onerror = () => {
+    loadingSpan.textContent = 'Failed loading OpenCV.js';
+  };
+  document.body.appendChild(script);
+})();
+
+</script>
+</body>
+</html>
